@@ -77,11 +77,11 @@ def make_value_info(name: str, dims) -> bytes:
 
 
 def make_attr_ints(name: str, ints) -> bytes:
-    # AttributeProto: name=1, ints=7, type=20 (INTS=7)
+    # AttributeProto: name=1, ints=8 (7 is floats!), type=20 (INTS=7)
     buf = bytearray()
     buf += field_str(1, name)
     for v in ints:
-        buf += field_varint(7, v)
+        buf += field_varint(8, v)
     buf += field_varint(20, 7)
     return bytes(buf)
 
