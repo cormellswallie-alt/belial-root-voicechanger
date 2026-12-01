@@ -43,6 +43,7 @@ val extractOrtSdk by tasks.registering {
 android {
     namespace = "com.belial.voicechanger"
     compileSdk = 35
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.belial.voicechanger"
