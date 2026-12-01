@@ -1,0 +1,6 @@
+build/
+*.idsig
+BelialRootVoiceChanger_v1.0.apk
+BelialRootVoiceChanger_v2.0.apk
+BelialRootVoiceChanger_v3.0.apk
+.DS_Store
