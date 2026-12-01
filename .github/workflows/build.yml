@@ -136,8 +136,8 @@ jobs:
           mkdir -p verify_apk
           unzip -q "$APK" -d verify_apk
           for dex in verify_apk/classes*.dex; do
-            if "$BT/dexdump" -f "$dex" | grep -q "Lde/robv/android/xposed/"; then
-              echo "ERROR: Xposed stub leaked into $dex!"
+            if "$BT/dexdump" -f "$dex" | grep -E "Class descriptor[[:space:]]*:[[:space:]]*'Lde/robv/android/xposed/"; then
+              echo "ERROR: Xposed stub class definition leaked into $dex!"
               exit 1
             fi
           done
