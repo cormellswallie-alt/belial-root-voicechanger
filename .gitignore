@@ -1,6 +1,10 @@
 build/
 *.idsig
+*.keystore
 BelialRootVoiceChanger_v1.0.apk
 BelialRootVoiceChanger_v2.0.apk
 BelialRootVoiceChanger_v3.0.apk
+BelialRootVoiceChanger_v4.0.apk
+BelialRootVoiceChanger_v5.0.apk
+apk_template/dex/
 .DS_Store

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.belial.voicechanger"
-    android:versionCode="400"
-    android:versionName="4.0.0-QQ-AntiClip">
+    android:versionCode="500"
+    android:versionName="5.0.0-Duixian">
 
     <uses-sdk
         android:minSdkVersion="24"
@@ -24,19 +24,22 @@
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
-        <!-- Xposed / LSPosed Module Metadata -->
+        <!-- Xposed / LSPosed Module Metadata (New XSharedPreferences API 93+) -->
         <meta-data
             android:name="xposedmodule"
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="贝利亚 Root 变声器 v4.0 (QQ/微信防递归双重Hook专修 + WSOLA 清爽/炸麦双引擎)" />
+            android:value="贝利亚 Root 变声器 v5.0 (WSOLA 清爽 / 暴走对线破麦 / 炸麦狂暴三引擎 + LSPosed XSharedPreferences)" />
         <meta-data
             android:name="xposedminversion"
-            android:value="82" />
+            android:value="93" />
+        <meta-data
+            android:name="xposedsharedprefs"
+            android:value="true" />
         <meta-data
             android:name="xposedscope"
-            android:value="com.tencent.mm;com.tencent.mobileqq;com.tencent.tmgp.pubgmhd;com.tencent.tmgp.sgame;com.discord" />
+            android:resource="@array/xposed_scope" />
 
         <activity
             android:name="com.belial.voicechanger.ui.MainActivity"

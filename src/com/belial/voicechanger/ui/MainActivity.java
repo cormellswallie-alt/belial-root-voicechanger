@@ -32,38 +32,42 @@ import com.belial.voicechanger.root.RootShellManager;
 import com.belial.voicechanger.service.VoiceChangerService;
 
 /**
- * Main Control Dashboard for Belial Root Voice Changer v2.0 (贝利亚 Root 变声器).
- * Supports Dual Sound Quality Modes:
- *  - ✨ 清爽高保真模式 (STYLE_CLEAN): 智能降噪门限 + 三次 Hermite 插值 + 纯净共振峰滤波，彻底告别杂音底噪
- *  - 💥 炸麦狂暴模式 (STYLE_EARRAPE): 原版八度方波下潜 + 38Hz 恶魔环调 + 咆哮失真混响，极致炸麦压迫感
+ * Main Control Dashboard for Belial Root Voice Changer v5.0.
+ * Triple Audio Engine Modes:
+ *  - ✨ 清爽高保真模式 (STYLE_CLEAN): 归一化互相关 WSOLA + Silk 防爆音限幅
+ *  - 📢 暴走对线模式   (STYLE_DUIXIAN): 超高响度动态压榨 + 电麦破音噪点 + 2.35kHz 人声清晰穿透
+ *  - 💥 炸麦狂暴模式   (STYLE_EARRAPE): 八度方波 + 38Hz 环调 + 电子管过载混响
  */
 public class MainActivity extends Activity {
 
     private TextView tvRootBadge;
     private TextView tvActivePresetTitle;
-    private TextView tvHalStatus;
+    private TextView tvSyncStatus;
     private Switch switchGlobalEnable;
-    private Switch switchRootHal;
+    private Switch switchRootPropSync;
     private SeekBar seekStrength;
     private TextView tvStrengthValue;
     private ProgressBar micLevelBar;
     private Button btnFloatingBall;
     private Button btnLoopbackTest;
 
-    // Dual Mode Selector Tabs (清爽模式 vs 炸麦模式)
+    // Triple Engine Mode Selector Tabs (清爽 / 对线 / 炸麦)
     private LinearLayout tabCleanMode;
+    private LinearLayout tabDuixianMode;
     private LinearLayout tabEarrapeMode;
     private TextView tvModeHintDesc;
 
     private LinearLayout cardBelial;
     private LinearLayout cardYujie;
     private LinearLayout cardMinion;
+    private LinearLayout cardDuixian;
 
     private boolean isGlobalEnabled = true;
-    private boolean isRootHalEnabled = true;
+    private boolean isRootPropSyncEnabled = true;
     private int currentMode = VoiceDspEngine.MODE_BELIAL;
     private int currentStyle = VoiceDspEngine.STYLE_CLEAN;
     private float currentStrength = 1.0f;
+    private boolean isUpdatingUi = false;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable meterUpdater = new Runnable() {
@@ -95,7 +99,7 @@ public class MainActivity extends Activity {
         currentMode = snap.mode;
         currentStyle = snap.style;
         currentStrength = snap.strength;
-        isRootHalEnabled = snap.rootHalHook;
+        isRootPropSyncEnabled = snap.rootPropSync;
 
         setContentView(buildDashboardView());
         refreshPresetCardsUI();
@@ -104,19 +108,32 @@ public class MainActivity extends Activity {
         startVoiceService(VoiceChangerService.ACTION_START_SERVICE);
 
         requestPermissionsIfNeeded();
-        probeRootAndInitializeHal();
+        probeEnvironmentStatus();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        // Reload config in case user switched from Floating Ball
+        // Reload config in case user switched preset/style from Floating Ball
         VoiceConfigManager.ConfigSnapshot snap = VoiceConfigManager.loadFromPrefs(this);
-        isGlobalEnabled = snap.enabled;
-        currentMode = snap.mode;
-        currentStyle = snap.style;
-        currentStrength = snap.strength;
-        if (switchGlobalEnable != null) switchGlobalEnable.setChecked(isGlobalEnabled);
+        isUpdatingUi = true;
+        try {
+            isGlobalEnabled = snap.enabled;
+            currentMode = snap.mode;
+            currentStyle = snap.style;
+            currentStrength = snap.strength;
+            isRootPropSyncEnabled = snap.rootPropSync;
+            if (switchGlobalEnable != null) switchGlobalEnable.setChecked(isGlobalEnabled);
+            if (switchRootPropSync != null) switchRootPropSync.setChecked(isRootPropSyncEnabled);
+            if (seekStrength != null) {
+                seekStrength.setProgress(Math.max(0, Math.min(130, Math.round((currentStrength - 0.40f) * 100))));
+            }
+            if (tvStrengthValue != null) {
+                tvStrengthValue.setText(Math.round(currentStrength * 100) + "%");
+            }
+        } finally {
+            isUpdatingUi = false;
+        }
         refreshPresetCardsUI();
         refreshStyleTabsUI();
         uiHandler.post(meterUpdater);
@@ -139,28 +156,49 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void probeRootAndInitializeHal() {
+    private void probeEnvironmentStatus() {
         new Thread(() -> {
             boolean granted = RootShellManager.checkRootAccess();
             if (granted) {
                 RootShellManager.grantSelfPermissionsViaRoot(getPackageName());
             }
-            VoiceConfigManager.saveConfig(MainActivity.this, isGlobalEnabled, currentMode, currentStyle, currentStrength, isRootHalEnabled);
-            final String halResult = granted
-                    ? RootShellManager.setupRootAudioHalEnvironment(isGlobalEnabled && isRootHalEnabled, currentMode)
+            VoiceConfigManager.saveConfig(
+                    MainActivity.this,
+                    isGlobalEnabled,
+                    currentMode,
+                    currentStyle,
+                    currentStrength,
+                    isRootPropSyncEnabled
+            );
+            final String rootDiag = granted
+                    ? RootShellManager.probeRootAudioEnvironment()
                     : "未检测到 SU 授权 (请在 Magisk / KernelSU / APatch 中授予 Root)";
+            final boolean xspActive = VoiceConfigManager.isXSharedPrefsActive();
+            final String xspNote = xspActive
+                    ? "LSPosed XSharedPreferences: 已激活 (Android 11+ SELinux 直通)"
+                    : "LSPosed XSharedPreferences: 未激活 (使用 Root 属性/文件通道)";
 
             uiHandler.post(() -> {
                 if (granted) {
-                    tvRootBadge.setText("⚡ ROOT (SU) 已授权 · 全局麦克风劫持就绪");
+                    tvRootBadge.setText(xspActive
+                            ? "⚡ ROOT + LSPosed 共享配置双通道就绪"
+                            : "⚡ ROOT (SU) 已授权 · 跨进程同步就绪");
                     tvRootBadge.setTextColor(Color.parseColor("#00E676"));
                     GradientDrawable bg = new GradientDrawable();
                     bg.setColor(Color.parseColor("#1A00E676"));
                     bg.setCornerRadius(dp(20));
                     bg.setStroke(dp(1), Color.parseColor("#00E676"));
                     tvRootBadge.setBackground(bg);
+                } else if (xspActive) {
+                    tvRootBadge.setText("✅ LSPosed 共享配置已激活 (无需 Root 也可同步)");
+                    tvRootBadge.setTextColor(Color.parseColor("#00E5FF"));
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(Color.parseColor("#1A00E5FF"));
+                    bg.setCornerRadius(dp(20));
+                    bg.setStroke(dp(1), Color.parseColor("#00E5FF"));
+                    tvRootBadge.setBackground(bg);
                 } else {
-                    tvRootBadge.setText("⚠️ ROOT 权限未响应 · 点击重新请求 SU");
+                    tvRootBadge.setText("⚠️ ROOT 权限未响应 · 点击重新检测");
                     tvRootBadge.setTextColor(Color.parseColor("#FFAB00"));
                     GradientDrawable bg = new GradientDrawable();
                     bg.setColor(Color.parseColor("#1AFFAB00"));
@@ -168,9 +206,9 @@ public class MainActivity extends Activity {
                     bg.setStroke(dp(1), Color.parseColor("#FFAB00"));
                     tvRootBadge.setBackground(bg);
                 }
-                tvHalStatus.setText(halResult);
+                tvSyncStatus.setText(xspNote + "\n" + rootDiag);
             });
-        }).start();
+        }, "BelialEnvProbeThread").start();
     }
 
     private View buildDashboardView() {
@@ -195,26 +233,26 @@ public class MainActivity extends Activity {
         headerCard.setBackground(headerBg);
 
         TextView title = new TextView(this);
-        title.setText("😈 贝利亚 ROOT 变声器 v2.0");
+        title.setText("😈 贝利亚 ROOT 变声器 v5.0");
         title.setTextColor(Color.WHITE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("双引擎架构：【✨清爽高保真】与【💥炸麦狂暴版】一键切换");
+        subtitle.setText("三引擎架构：【✨清爽高保真】·【📢暴走对线】·【💥炸麦狂暴】");
         subtitle.setTextColor(Color.parseColor("#80D8FF"));
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         subtitle.setPadding(0, dp(4), 0, dp(12));
 
         tvRootBadge = new TextView(this);
-        tvRootBadge.setText("⏳ 正在请求 Root (SU) 权限与检测音频节点...");
+        tvRootBadge.setText("⏳ 正在检测 LSPosed 与 Root (SU) 环境...");
         tvRootBadge.setTextColor(Color.parseColor("#FFD740"));
         tvRootBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tvRootBadge.setTypeface(Typeface.DEFAULT_BOLD);
         tvRootBadge.setPadding(dp(12), dp(7), dp(12), dp(7));
         tvRootBadge.setOnClickListener(v -> {
-            Toast.makeText(MainActivity.this, "正在重新请求 su 权限...", Toast.LENGTH_SHORT).show();
-            probeRootAndInitializeHal();
+            Toast.makeText(MainActivity.this, "正在重新检测环境与权限...", Toast.LENGTH_SHORT).show();
+            probeEnvironmentStatus();
         });
 
         tvActivePresetTitle = new TextView(this);
@@ -235,47 +273,56 @@ public class MainActivity extends Activity {
         );
         cardLp.topMargin = dp(14);
 
-        // 2. Dual Audio Engine Mode Switcher Card (清爽模式 vs 炸麦模式)
-        LinearLayout dualModeCard = createSectionCard();
-        TextView dualModeHeader = new TextView(this);
-        dualModeHeader.setText("🎚️ 音质引擎模式 (清爽无杂音 / 炸麦重失真)");
-        dualModeHeader.setTextColor(Color.WHITE);
-        dualModeHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-        dualModeHeader.setTypeface(Typeface.DEFAULT_BOLD);
-        dualModeHeader.setPadding(0, 0, 0, dp(10));
+        // 2. Triple Audio Engine Mode Switcher Card (清爽 / 对线 / 炸麦)
+        LinearLayout styleCard = createSectionCard();
+        TextView styleHeader = new TextView(this);
+        styleHeader.setText("🎚️ 音质引擎模式 (清爽 / 对线破麦 / 炸麦)");
+        styleHeader.setTextColor(Color.WHITE);
+        styleHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        styleHeader.setTypeface(Typeface.DEFAULT_BOLD);
+        styleHeader.setPadding(0, 0, 0, dp(10));
 
         LinearLayout tabRow = new LinearLayout(this);
         tabRow.setOrientation(LinearLayout.HORIZONTAL);
 
         tabCleanMode = createStyleTab(
-                "✨ 清爽模式 (推荐)",
-                "零底噪 · 字字清晰",
+                "✨ 清爽模式",
+                "高保真防爆",
                 VoiceDspEngine.STYLE_CLEAN
         );
+        tabDuixianMode = createStyleTab(
+                "📢 对线模式",
+                "大声带噪清晰",
+                VoiceDspEngine.STYLE_DUIXIAN
+        );
         tabEarrapeMode = createStyleTab(
-                "💥 炸麦模式 (原版)",
-                "重度失真 · 狂暴咆哮",
+                "💥 炸麦模式",
+                "重失真咆哮",
                 VoiceDspEngine.STYLE_EARRAPE
         );
 
         LinearLayout.LayoutParams tabLpLeft = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tabLpLeft.rightMargin = dp(6);
+        tabLpLeft.rightMargin = dp(4);
+        LinearLayout.LayoutParams tabLpMid = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tabLpMid.leftMargin = dp(4);
+        tabLpMid.rightMargin = dp(4);
         LinearLayout.LayoutParams tabLpRight = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tabLpRight.leftMargin = dp(6);
+        tabLpRight.leftMargin = dp(4);
 
         tabRow.addView(tabCleanMode, tabLpLeft);
+        tabRow.addView(tabDuixianMode, tabLpMid);
         tabRow.addView(tabEarrapeMode, tabLpRight);
 
         tvModeHintDesc = new TextView(this);
         tvModeHintDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         tvModeHintDesc.setPadding(0, dp(10), 0, 0);
 
-        dualModeCard.addView(dualModeHeader);
-        dualModeCard.addView(tabRow);
-        dualModeCard.addView(tvModeHintDesc);
-        root.addView(dualModeCard, cardLp);
+        styleCard.addView(styleHeader);
+        styleCard.addView(tabRow);
+        styleCard.addView(tvModeHintDesc);
+        root.addView(styleCard, cardLp);
 
-        // 3. Global Switch & Root HAL Hook Switch Card
+        // 3. Global Switch & Cross-Process Sync Card
         LinearLayout switchCard = createSectionCard();
 
         LinearLayout rowGlobal = new LinearLayout(this);
@@ -290,87 +337,103 @@ public class MainActivity extends Activity {
         switchGlobalEnable = new Switch(this);
         switchGlobalEnable.setChecked(isGlobalEnabled);
         switchGlobalEnable.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (isUpdatingUi) return;
             isGlobalEnabled = isChecked;
             syncAndApplyConfig();
         });
         rowGlobal.addView(lblGlobal, weightLp);
         rowGlobal.addView(switchGlobalEnable);
 
-        LinearLayout rowHal = new LinearLayout(this);
-        rowHal.setOrientation(LinearLayout.HORIZONTAL);
-        rowHal.setGravity(Gravity.CENTER_VERTICAL);
-        rowHal.setPadding(0, dp(10), 0, 0);
-        TextView lblHal = new TextView(this);
-        lblHal.setText("⚡ Root 音频 HAL + LSPosed 双擎劫持");
-        lblHal.setTextColor(Color.parseColor("#B39DDB"));
-        lblHal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        switchRootHal = new Switch(this);
-        switchRootHal.setChecked(isRootHalEnabled);
-        switchRootHal.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            isRootHalEnabled = isChecked;
+        LinearLayout rowPropSync = new LinearLayout(this);
+        rowPropSync.setOrientation(LinearLayout.HORIZONTAL);
+        rowPropSync.setGravity(Gravity.CENTER_VERTICAL);
+        rowPropSync.setPadding(0, dp(10), 0, 0);
+        TextView lblPropSync = new TextView(this);
+        lblPropSync.setText("⚡ Root 属性兼容镜像 (setprop / tmp)");
+        lblPropSync.setTextColor(Color.parseColor("#B39DDB"));
+        lblPropSync.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        switchRootPropSync = new Switch(this);
+        switchRootPropSync.setChecked(isRootPropSyncEnabled);
+        switchRootPropSync.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (isUpdatingUi) return;
+            isRootPropSyncEnabled = isChecked;
             syncAndApplyConfig();
         });
-        rowHal.addView(lblHal, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        rowHal.addView(switchRootHal);
+        rowPropSync.addView(lblPropSync, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        rowPropSync.addView(switchRootPropSync);
 
-        tvHalStatus = new TextView(this);
-        tvHalStatus.setText("正在初始化底层音频路由...");
-        tvHalStatus.setTextColor(Color.parseColor("#78909C"));
-        tvHalStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        tvHalStatus.setPadding(0, dp(8), 0, 0);
+        tvSyncStatus = new TextView(this);
+        tvSyncStatus.setText("正在初始化跨进程配置同步通道...");
+        tvSyncStatus.setTextColor(Color.parseColor("#78909C"));
+        tvSyncStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tvSyncStatus.setPadding(0, dp(8), 0, 0);
 
         switchCard.addView(rowGlobal);
-        switchCard.addView(rowHal);
-        switchCard.addView(tvHalStatus);
+        switchCard.addView(rowPropSync);
+        switchCard.addView(tvSyncStatus);
         root.addView(switchCard, cardLp);
 
-        // 4. Section Title: 3 Classic Voice Presets
+        // 4. Section Title: 4 Voice Presets (including Dedicated Duixian Mode)
         TextView presetHeader = new TextView(this);
-        presetHeader.setText("🔥 选择 3 种经典变声音效");
+        presetHeader.setText("🔥 选择变声音效 / 对线模式");
         presetHeader.setTextColor(Color.parseColor("#E0E0E0"));
         presetHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         presetHeader.setTypeface(Typeface.DEFAULT_BOLD);
         presetHeader.setPadding(dp(4), dp(16), 0, dp(8));
         root.addView(presetHeader);
 
-        // Preset 1: 贝利亚音 (Ultraman Belial)
-        cardBelial = createVoicePresetCard(
-                VoiceDspEngine.MODE_BELIAL,
-                "😈 01. 贝利亚音 (暗黑银河魔神)",
-                "【清爽模式】-4.8半音纯净胸腔共鸣+智能降噪门限，低沉霸气且字字清晰；【炸麦模式】八度方波+38Hz恶魔环调咆哮失真",
-                "核心主推"
-        );
-        root.addView(cardBelial);
-
-        // Preset 2: 御姐音 (Mature Queen)
         LinearLayout.LayoutParams presetLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
         );
         presetLp.topMargin = dp(10);
+
+        // Preset 1: 原声对线麦 (Featured New Mode)
+        cardDuixian = createVoicePresetCard(
+                VoiceDspEngine.MODE_DUIXIAN,
+                "📢 01. 暴走电麦 / 原声对线",
+                "本音不变调确保字字听清 + 强力动态响度压榨大幅拉高音量 + 电麦电流底噪与说话破麦颗粒感，对线压迫感直接拉满",
+                "对线神器",
+                "#FF6D00"
+        );
+        root.addView(cardDuixian);
+
+        // Preset 2: 贝利亚音 (Ultraman Belial)
+        cardBelial = createVoicePresetCard(
+                VoiceDspEngine.MODE_BELIAL,
+                "😈 02. 贝利亚音 (暗黑银河魔神)",
+                "【清爽】-3.8半音 WSOLA 低沉胸腔共鸣与 Silk 防爆音；【对线】深沉大声带噪压制；【炸麦】八度方波+38Hz恶魔环调咆哮",
+                "核心主推",
+                "#D50000"
+        );
+        root.addView(cardBelial, presetLp);
+
+        // Preset 3: 御姐音 (Mature Queen)
         cardYujie = createVoicePresetCard(
                 VoiceDspEngine.MODE_YUJIE,
-                "💋 02. 御姐音 (磁性成熟女神)",
-                "+2.6 半音自然女声基频 + 620Hz 温暖胸腔共振峰 + 2.85kHz 丝滑高频激励，声音成熟自然无电流杂音",
-                "经典女声"
+                "💋 03. 御姐音 (磁性成熟女神)",
+                "+2.5 半音 WSOLA 自然女声基频 + 300Hz 去闷 + 2.2kHz 清晰高频，成熟磁性且支持叠加对线大声模式",
+                "经典女声",
+                "#AA00FF"
         );
         root.addView(cardYujie, presetLp);
 
-        // Preset 3: 搞怪娃娃 / 小黄人音 (Minion / Doll)
+        // Preset 4: 搞怪娃娃 / 小黄人音 (Minion / Doll)
         cardMinion = createVoicePresetCard(
                 VoiceDspEngine.MODE_MINION,
-                "🍌 03. 搞怪娃娃 / 小黄人音",
-                "+7.0 半音高频氦气变调 + 260Hz 低切声道缩窄 + 灵动微颤音，干净清脆的游戏开黑整活音效",
-                "娱乐整活"
+                "🍌 04. 搞怪娃娃 / 小黄人音",
+                "+6.0 半音高频变调 + 230Hz 低切声道缩窄 + 1.75kHz 清晰咬字，开黑整活与对线嘲讽利器",
+                "娱乐整活",
+                "#FF8F00"
         );
         root.addView(cardMinion, presetLp);
 
-        // 5. DSP Intensity & Formant Strength Slider Card
+        // 5. DSP Intensity & Loudness/Formant Strength Slider Card
         LinearLayout sliderCard = createSectionCard();
         LinearLayout sliderHeaderRow = new LinearLayout(this);
         sliderHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
         TextView lblStrength = new TextView(this);
-        lblStrength.setText("🎛️ 变声幅度 / 共振深度调节");
+        lblStrength.setText("🎛️ 变声幅度 / 对线响度与噪点强度");
         lblStrength.setTextColor(Color.WHITE);
         lblStrength.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         lblStrength.setTypeface(Typeface.DEFAULT_BOLD);
@@ -405,7 +468,7 @@ public class MainActivity extends Activity {
         });
 
         TextView lblMeter = new TextView(this);
-        lblMeter.setText("实时麦克风变声电平监测:");
+        lblMeter.setText("实时变声输出电平监测:");
         lblMeter.setTextColor(Color.parseColor("#90A4AE"));
         lblMeter.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         lblMeter.setPadding(0, dp(8), 0, dp(4));
@@ -479,19 +542,19 @@ public class MainActivity extends Activity {
         LinearLayout tab = new LinearLayout(this);
         tab.setOrientation(LinearLayout.VERTICAL);
         tab.setGravity(Gravity.CENTER);
-        tab.setPadding(dp(10), dp(12), dp(10), dp(12));
+        tab.setPadding(dp(6), dp(11), dp(6), dp(11));
 
         TextView tvTitle = new TextView(this);
         tvTitle.setText(titleText);
         tvTitle.setTextColor(Color.WHITE);
-        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
         tvTitle.setGravity(Gravity.CENTER);
 
         TextView tvSub = new TextView(this);
         tvSub.setText(subText);
         tvSub.setTextColor(Color.parseColor("#B0BEC5"));
-        tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         tvSub.setGravity(Gravity.CENTER);
         tvSub.setPadding(0, dp(3), 0, 0);
 
@@ -500,7 +563,12 @@ public class MainActivity extends Activity {
 
         tab.setOnClickListener(v -> {
             currentStyle = styleValue;
+            if (styleValue != VoiceDspEngine.STYLE_DUIXIAN && currentMode == VoiceDspEngine.MODE_DUIXIAN) {
+                // Switching away from Duixian engine while on raw Duixian preset -> return to Belial preset
+                currentMode = VoiceDspEngine.MODE_BELIAL;
+            }
             refreshStyleTabsUI();
+            refreshPresetCardsUI();
             syncAndApplyConfig();
             Toast.makeText(MainActivity.this, "已切换至: " + VoiceDspEngine.getStyleName(styleValue), Toast.LENGTH_SHORT).show();
         });
@@ -510,29 +578,34 @@ public class MainActivity extends Activity {
 
     private void refreshStyleTabsUI() {
         boolean isClean = (currentStyle == VoiceDspEngine.STYLE_CLEAN);
-        if (tabCleanMode != null) {
-            GradientDrawable bgClean = new GradientDrawable();
-            bgClean.setColor(Color.parseColor(isClean ? "#0A2E36" : "#15111E"));
-            bgClean.setCornerRadius(dp(14));
-            bgClean.setStroke(dp(isClean ? 2 : 1), Color.parseColor(isClean ? "#00E5FF" : "#2B223C"));
-            tabCleanMode.setBackground(bgClean);
-        }
-        if (tabEarrapeMode != null) {
-            GradientDrawable bgEarrape = new GradientDrawable();
-            bgEarrape.setColor(Color.parseColor(!isClean ? "#330814" : "#15111E"));
-            bgEarrape.setCornerRadius(dp(14));
-            bgEarrape.setStroke(dp(!isClean ? 2 : 1), Color.parseColor(!isClean ? "#FF1744" : "#2B223C"));
-            tabEarrapeMode.setBackground(bgEarrape);
-        }
+        boolean isDuixian = (currentStyle == VoiceDspEngine.STYLE_DUIXIAN);
+        boolean isEarrape = (currentStyle == VoiceDspEngine.STYLE_EARRAPE);
+
+        styleTabView(tabCleanMode, isClean, "#0A2E36", "#00E5FF");
+        styleTabView(tabDuixianMode, isDuixian, "#331D05", "#FF9100");
+        styleTabView(tabEarrapeMode, isEarrape, "#330814", "#FF1744");
+
         if (tvModeHintDesc != null) {
             if (isClean) {
-                tvModeHintDesc.setText("✅ 当前【清爽高保真模式】：已启用智能包络降噪门限 + 4点三次 Hermite 插值 + 纯净 Biquad 共振峰滤波，彻底消除电流杂音与底噪。");
+                tvModeHintDesc.setText("✅ 当前【清爽高保真模式】：WSOLA 归一化互相关基音对齐 + 三次 Hermite 插值 + 减法式 Biquad 共振峰 + Silk 防爆音限幅，QQ/微信语音清晰不炸麦。");
                 tvModeHintDesc.setTextColor(Color.parseColor("#80D8FF"));
+            } else if (isDuixian) {
+                tvModeHintDesc.setText("📢 当前【暴走对线模式】：230Hz 低切防糊 + 2.35kHz 人声穿透激励 + 强力动态响度压榨 + 廉价电麦电流/说话破麦噪点，声音大幅变大、带噪同时清晰听得懂！");
+                tvModeHintDesc.setTextColor(Color.parseColor("#FFCC80"));
             } else {
-                tvModeHintDesc.setText("🔥 当前【炸麦狂暴模式】：已启用过零八度方波发生器 + 38Hz 恶魔环形调制 + 电子管过载失真，适合整活炸麦震慑。");
+                tvModeHintDesc.setText("🔥 当前【炸麦狂暴模式】：八度方波分频 + 38Hz 恶魔环形调制 + 电子管过载失真与深渊混响，适合开黑整活震慑。");
                 tvModeHintDesc.setTextColor(Color.parseColor("#FF8A80"));
             }
         }
+    }
+
+    private void styleTabView(LinearLayout tab, boolean active, String activeBg, String activeStroke) {
+        if (tab == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor(active ? activeBg : "#15111E"));
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(active ? 2 : 1), Color.parseColor(active ? activeStroke : "#2B223C"));
+        tab.setBackground(bg);
     }
 
     private LinearLayout createSectionCard() {
@@ -547,7 +620,7 @@ public class MainActivity extends Activity {
         return card;
     }
 
-    private LinearLayout createVoicePresetCard(final int mode, String titleText, String descText, String badgeText) {
+    private LinearLayout createVoicePresetCard(final int mode, String titleText, String descText, String badgeText, String badgeHex) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(16), dp(14), dp(16), dp(14));
@@ -559,7 +632,7 @@ public class MainActivity extends Activity {
         TextView tvTitle = new TextView(this);
         tvTitle.setText(titleText);
         tvTitle.setTextColor(Color.WHITE);
-        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
         tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
 
         TextView tvBadge = new TextView(this);
@@ -569,7 +642,7 @@ public class MainActivity extends Activity {
         tvBadge.setTypeface(Typeface.DEFAULT_BOLD);
         tvBadge.setPadding(dp(8), dp(3), dp(8), dp(3));
         GradientDrawable badgeBg = new GradientDrawable();
-        badgeBg.setColor(Color.parseColor("#D50000"));
+        badgeBg.setColor(Color.parseColor(badgeHex));
         badgeBg.setCornerRadius(dp(10));
         tvBadge.setBackground(badgeBg);
 
@@ -587,11 +660,17 @@ public class MainActivity extends Activity {
 
         card.setOnClickListener(v -> {
             currentMode = mode;
+            if (mode == VoiceDspEngine.MODE_DUIXIAN) {
+                currentStyle = VoiceDspEngine.STYLE_DUIXIAN;
+            }
             if (!isGlobalEnabled) {
                 isGlobalEnabled = true;
+                isUpdatingUi = true;
                 if (switchGlobalEnable != null) switchGlobalEnable.setChecked(true);
+                isUpdatingUi = false;
             }
             refreshPresetCardsUI();
+            refreshStyleTabsUI();
             syncAndApplyConfig();
             Toast.makeText(MainActivity.this, "已激活: " + VoiceDspEngine.getModeName(mode), Toast.LENGTH_SHORT).show();
         });
@@ -600,6 +679,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshPresetCardsUI() {
+        stylePresetCard(cardDuixian, currentMode == VoiceDspEngine.MODE_DUIXIAN, "#FF9100", "#331D05");
         stylePresetCard(cardBelial, currentMode == VoiceDspEngine.MODE_BELIAL, "#FF1744", "#2B0918");
         stylePresetCard(cardYujie, currentMode == VoiceDspEngine.MODE_YUJIE, "#E040FB", "#240B2E");
         stylePresetCard(cardMinion, currentMode == VoiceDspEngine.MODE_MINION, "#FFD740", "#26200B");
@@ -624,19 +704,14 @@ public class MainActivity extends Activity {
     private void syncAndApplyConfig() {
         refreshPresetCardsUI();
         refreshStyleTabsUI();
-        VoiceConfigManager.saveConfig(this, isGlobalEnabled, currentMode, currentStyle, currentStrength, isRootHalEnabled);
+        VoiceConfigManager.saveConfig(this, isGlobalEnabled, currentMode, currentStyle, currentStrength, isRootPropSyncEnabled);
         startVoiceService(VoiceChangerService.ACTION_UPDATE_CONFIG);
-        new Thread(() -> {
-            if (RootShellManager.isRootGrantedCached()) {
-                RootShellManager.setupRootAudioHalEnvironment(isGlobalEnabled && isRootHalEnabled, currentMode);
-            }
-        }).start();
     }
 
     private void updateActionButtonsText() {
         if (btnFloatingBall != null) {
             boolean showing = VoiceChangerService.isFloatingShowing();
-            btnFloatingBall.setText(showing ? "🟣 关闭全局变声悬浮球 (运行中)" : "🟣 开启全局变声悬浮球 (游戏内一键切清爽/炸麦)");
+            btnFloatingBall.setText(showing ? "🟣 关闭全局变声悬浮球 (运行中)" : "🟣 开启全局变声悬浮球 (一键切清爽/对线/炸麦)");
         }
         if (btnLoopbackTest != null) {
             boolean running = VoiceChangerService.isLoopbackRunning();

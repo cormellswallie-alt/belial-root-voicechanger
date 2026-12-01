@@ -7,35 +7,36 @@ import android.os.Build;
 import com.belial.voicechanger.config.VoiceConfigManager;
 import com.belial.voicechanger.dsp.VoiceDspEngine;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.util.WeakHashMap;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * Global Microphone AudioRecord Hook v4.0 for LSPosed / EdXposed / Xposed.
+ * Global Microphone AudioRecord Hook v5.0 for LSPosed / EdXposed / Xposed.
  *
- * CRITICAL QQ / WeChat Fixes in v4.0:
- *  1) ThreadLocal Re-Entrancy Guard (`IS_PROCESSING`):
- *     In Android framework, `AudioRecord.read(byte[], int, int)` internally delegates to
- *     `AudioRecord.read(byte[], int, int, int)`. Without a re-entrancy guard, hooking all `read`
- *     overloads processes the SAME audio buffer TWICE on every read call (double pitch shift,
- *     corrupted WSOLA ring buffer, and squared distortion = instant earrape in QQ!).
- *  2) Do NOT attach hardware NoiseSuppressor/AEC inside target apps:
- *     QQ PTT (Silk/Amr/Opus) and VoIP engines run their own software AGC & NS. Attaching a second
- *     hardware effect causes severe phase pumping and metallic distortion.
- *  3) Exact Odd-Byte & Offset Handling for `AudioRecord.read(byte[], offset, size)`:
- *     Ensures 16-bit Little-Endian sample boundaries are strictly respected.
+ * Key Upgrades in v5.0:
+ *  1) Priority-1 LSPosed New XSharedPreferences (`xposedsharedprefs=true`):
+ *     SELinux-safe real-time config sync across Android 11-15 with automatic fallback
+ *     to SystemProperties and `/data/local/tmp/belial_voice_cfg.prop`.
+ *  2) Hooks ALL `startRecording` overloads via `hookAllMethods` and syncs sampleRate/channels
+ *     before resetting DSP buffers; cleans up engine state on `release()`.
+ *  3) Preserves ThreadLocal re-entrancy guard preventing double-processing across `read` overloads.
  */
 public class AudioRecordXposedHook implements IXposedHookLoadPackage {
 
     private static final WeakHashMap<AudioRecord, VoiceDspEngine> engineMap = new WeakHashMap<>();
     private static volatile long lastConfigCheckMs = 0;
     private static volatile VoiceConfigManager.ConfigSnapshot cachedConfig = new VoiceConfigManager.ConfigSnapshot();
+    private static volatile XSharedPreferences xSharedPrefs = null;
+    private static volatile boolean xPrefsLoadedOnce = false;
+    private static volatile String lastLoggedSource = null;
 
     // Re-entrancy guard to prevent double-processing when read(3-args) calls read(4-args)
     private static final ThreadLocal<Boolean> IS_IN_READ_HOOK = new ThreadLocal<Boolean>() {
@@ -50,51 +51,152 @@ public class AudioRecordXposedHook implements IXposedHookLoadPackage {
             VoiceDspEngine engine = engineMap.get(record);
             if (engine == null) {
                 engine = new VoiceDspEngine();
-                if (record != null) {
-                    try {
-                        int sr = record.getSampleRate();
-                        if (sr > 0) {
-                            engine.setSampleRate(sr);
-                        }
-                        int ch = record.getChannelCount();
-                        if (ch >= 1 && ch <= 2) {
-                            engine.setChannelCount(ch);
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                }
+                syncRecordAudioFormat(record, engine);
                 engineMap.put(record, engine);
             }
             return engine;
         }
     }
 
+    private static void removeEngineForRecord(AudioRecord record) {
+        if (record == null) return;
+        synchronized (engineMap) {
+            engineMap.remove(record);
+        }
+    }
+
+    private static void syncRecordAudioFormat(AudioRecord record, VoiceDspEngine engine) {
+        if (record == null || engine == null) return;
+        try {
+            int sr = record.getSampleRate();
+            if (sr > 0) {
+                engine.setSampleRate(sr);
+            }
+            int ch = record.getChannelCount();
+            if (ch >= 1 && ch <= 2) {
+                engine.setChannelCount(ch);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void initXSharedPreferences() {
+        try {
+            XSharedPreferences prefs = new XSharedPreferences(
+                    VoiceConfigManager.PACKAGE_NAME,
+                    VoiceConfigManager.PREF_NAME
+            );
+            prefs.makeWorldReadable();
+            xSharedPrefs = prefs;
+            xPrefsLoadedOnce = false;
+        } catch (Throwable t) {
+            xSharedPrefs = null;
+        }
+    }
+
+    private static VoiceConfigManager.ConfigSnapshot readFromXSharedPrefs() {
+        XSharedPreferences prefs = xSharedPrefs;
+        if (prefs == null) return null;
+        try {
+            File f = prefs.getFile();
+            if (f == null || !f.canRead()) {
+                return null;
+            }
+            if (!xPrefsLoadedOnce || prefs.hasFileChanged()) {
+                prefs.reload();
+                xPrefsLoadedOnce = true;
+            }
+            if (!prefs.contains(VoiceConfigManager.KEY_ENABLED)) {
+                return null;
+            }
+            VoiceConfigManager.ConfigSnapshot snap = new VoiceConfigManager.ConfigSnapshot();
+            snap.enabled = prefs.getBoolean(VoiceConfigManager.KEY_ENABLED, true);
+            snap.mode = VoiceConfigManager.sanitizeMode(
+                    prefs.getInt(VoiceConfigManager.KEY_MODE, VoiceDspEngine.MODE_BELIAL)
+            );
+            snap.style = VoiceConfigManager.sanitizeStyle(
+                    prefs.getInt(VoiceConfigManager.KEY_STYLE, VoiceDspEngine.STYLE_CLEAN)
+            );
+            snap.strength = VoiceConfigManager.sanitizeStrength(
+                    prefs.getFloat(VoiceConfigManager.KEY_STRENGTH, 1.0f)
+            );
+            snap.source = "XSharedPreferences";
+            return snap;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static VoiceConfigManager.ConfigSnapshot getLatestConfig() {
         long now = System.currentTimeMillis();
-        if (now - lastConfigCheckMs > 300) {
+        if (now - lastConfigCheckMs > 250) {
             lastConfigCheckMs = now;
-            cachedConfig = VoiceConfigManager.readGlobalConfigFast();
+            VoiceConfigManager.ConfigSnapshot snap = readFromXSharedPrefs();
+            if (snap == null) {
+                snap = VoiceConfigManager.readGlobalConfigFast();
+            }
+            cachedConfig = snap;
+            if (snap != null && !snap.source.equals(lastLoggedSource)) {
+                lastLoggedSource = snap.source;
+                XposedBridge.log("[BelialVoiceChanger v5.0] Active config channel: " + snap.source
+                        + " (enabled=" + snap.enabled + ", mode=" + snap.mode + ", style=" + snap.style + ")");
+            }
         }
         return cachedConfig;
     }
 
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
-        if (lpparam == null || "com.belial.voicechanger".equals(lpparam.packageName)) {
+        if (lpparam == null || VoiceConfigManager.PACKAGE_NAME.equals(lpparam.packageName)) {
             return;
         }
 
         try {
+            initXSharedPreferences();
             hookAudioRecordMethods();
-            XposedBridge.log("[BelialVoiceChanger v4.0] Hooked AudioRecord in: " + lpparam.packageName + " (" + lpparam.processName + ")");
+            XposedBridge.log("[BelialVoiceChanger v5.0] Hooked AudioRecord in: "
+                    + lpparam.packageName + " (" + lpparam.processName + ")");
         } catch (Throwable t) {
             XposedBridge.log(t);
         }
     }
 
+    private interface ReadAction {
+        void onRead(AudioRecord record, XC_MethodHook.MethodHookParam param, int readCount);
+    }
+
+    private XC_MethodHook createGuardedReadHook(final ReadAction action) {
+        return new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!Boolean.TRUE.equals(IS_IN_READ_HOOK.get())) {
+                    IS_IN_READ_HOOK.set(Boolean.TRUE);
+                    param.setObjectExtra("top_level", Boolean.TRUE);
+                }
+            }
+
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (param.getObjectExtra("top_level") == Boolean.TRUE) {
+                    try {
+                        Object res = param.getResult();
+                        if (res instanceof Integer) {
+                            int count = (Integer) res;
+                            if (count > 0) {
+                                action.onRead((AudioRecord) param.thisObject, param, count);
+                            }
+                        }
+                    } finally {
+                        IS_IN_READ_HOOK.set(Boolean.FALSE);
+                    }
+                }
+            }
+        };
+    }
+
     private void hookAudioRecordMethods() {
-        // Reset DSP ring buffer cleanly whenever a new recording session starts (e.g. each QQ voice message)
-        XposedHelpers.findAndHookMethod(
+        // Hook ALL startRecording() overloads (no-arg and startRecording(MediaSyncEvent))
+        XposedBridge.hookAllMethods(
                 AudioRecord.class,
                 "startRecording",
                 new XC_MethodHook() {
@@ -103,262 +205,69 @@ public class AudioRecordXposedHook implements IXposedHookLoadPackage {
                         AudioRecord rec = (AudioRecord) param.thisObject;
                         if (rec != null) {
                             VoiceDspEngine engine = getEngineForRecord(rec);
+                            syncRecordAudioFormat(rec, engine);
                             engine.resetState();
                         }
                     }
                 }
         );
 
-        // 1. Hook AudioRecord.read(byte[], int, int)
-        XposedHelpers.findAndHookMethod(
+        // Release cached DSP buffers promptly when AudioRecord is released
+        XposedBridge.hookAllMethods(
                 AudioRecord.class,
-                "read",
-                byte[].class, int.class, int.class,
+                "release",
                 new XC_MethodHook() {
                     @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!IS_IN_READ_HOOK.get()) {
-                            IS_IN_READ_HOOK.set(Boolean.TRUE);
-                            param.setObjectExtra("top_level", Boolean.TRUE);
-                        }
-                    }
-
-                    @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        if (param.getObjectExtra("top_level") == Boolean.TRUE) {
-                            try {
-                                Object res = param.getResult();
-                                if (res instanceof Integer) {
-                                    int bytesRead = (Integer) res;
-                                    if (bytesRead > 0) {
-                                        processByteArrayRead((AudioRecord) param.thisObject, (byte[]) param.args[0], (Integer) param.args[1], bytesRead);
-                                    }
-                                }
-                            } finally {
-                                IS_IN_READ_HOOK.set(Boolean.FALSE);
-                            }
-                        }
+                        removeEngineForRecord((AudioRecord) param.thisObject);
                     }
                 }
         );
 
-        // 2. Hook AudioRecord.read(byte[], int, int, int) [API 23+]
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            XposedHelpers.findAndHookMethod(
-                    AudioRecord.class,
-                    "read",
-                    byte[].class, int.class, int.class, int.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            if (!IS_IN_READ_HOOK.get()) {
-                                IS_IN_READ_HOOK.set(Boolean.TRUE);
-                                param.setObjectExtra("top_level", Boolean.TRUE);
-                            }
-                        }
+        XC_MethodHook byteArrayHook = createGuardedReadHook((record, param, bytesRead) ->
+                processByteArrayRead(record, (byte[]) param.args[0], (Integer) param.args[1], bytesRead));
 
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            if (param.getObjectExtra("top_level") == Boolean.TRUE) {
-                                try {
-                                    Object res = param.getResult();
-                                    if (res instanceof Integer) {
-                                        int bytesRead = (Integer) res;
-                                        if (bytesRead > 0) {
-                                            processByteArrayRead((AudioRecord) param.thisObject, (byte[]) param.args[0], (Integer) param.args[1], bytesRead);
-                                        }
-                                    }
-                                } finally {
-                                    IS_IN_READ_HOOK.set(Boolean.FALSE);
-                                }
-                            }
-                        }
-                    }
-            );
+        XC_MethodHook shortArrayHook = createGuardedReadHook((record, param, shortsRead) ->
+                processShortArrayRead(record, (short[]) param.args[0], (Integer) param.args[1], shortsRead));
+
+        XC_MethodHook byteBufferHook = createGuardedReadHook((record, param, bytesRead) ->
+                processByteBufferRead(record, (ByteBuffer) param.args[0], bytesRead));
+
+        XC_MethodHook floatArrayHook = createGuardedReadHook((record, param, floatsRead) ->
+                processFloatArrayRead(record, (float[]) param.args[0], (Integer) param.args[1], floatsRead));
+
+        // 1. AudioRecord.read(byte[], int, int)
+        XposedHelpers.findAndHookMethod(AudioRecord.class, "read", byte[].class, int.class, int.class, byteArrayHook);
+
+        // 2. AudioRecord.read(byte[], int, int, int) [API 23+]
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            XposedHelpers.findAndHookMethod(AudioRecord.class, "read", byte[].class, int.class, int.class, int.class, byteArrayHook);
         }
 
-        // 3. Hook AudioRecord.read(short[], int, int)
-        XposedHelpers.findAndHookMethod(
-                AudioRecord.class,
-                "read",
-                short[].class, int.class, int.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!IS_IN_READ_HOOK.get()) {
-                            IS_IN_READ_HOOK.set(Boolean.TRUE);
-                            param.setObjectExtra("top_level", Boolean.TRUE);
-                        }
-                    }
+        // 3. AudioRecord.read(short[], int, int)
+        XposedHelpers.findAndHookMethod(AudioRecord.class, "read", short[].class, int.class, int.class, shortArrayHook);
 
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (param.getObjectExtra("top_level") == Boolean.TRUE) {
-                            try {
-                                Object res = param.getResult();
-                                if (res instanceof Integer) {
-                                    int shortsRead = (Integer) res;
-                                    if (shortsRead > 0) {
-                                        processShortArrayRead((AudioRecord) param.thisObject, (short[]) param.args[0], (Integer) param.args[1], shortsRead);
-                                    }
-                                }
-                            } finally {
-                                IS_IN_READ_HOOK.set(Boolean.FALSE);
-                            }
-                        }
-                    }
-                }
-        );
-
-        // 4. Hook AudioRecord.read(short[], int, int, int) [API 23+]
+        // 4. AudioRecord.read(short[], int, int, int) [API 23+]
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            XposedHelpers.findAndHookMethod(
-                    AudioRecord.class,
-                    "read",
-                    short[].class, int.class, int.class, int.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            if (!IS_IN_READ_HOOK.get()) {
-                                IS_IN_READ_HOOK.set(Boolean.TRUE);
-                                param.setObjectExtra("top_level", Boolean.TRUE);
-                            }
-                        }
-
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            if (param.getObjectExtra("top_level") == Boolean.TRUE) {
-                                try {
-                                    Object res = param.getResult();
-                                    if (res instanceof Integer) {
-                                        int shortsRead = (Integer) res;
-                                        if (shortsRead > 0) {
-                                            processShortArrayRead((AudioRecord) param.thisObject, (short[]) param.args[0], (Integer) param.args[1], shortsRead);
-                                        }
-                                    }
-                                } finally {
-                                    IS_IN_READ_HOOK.set(Boolean.FALSE);
-                                }
-                            }
-                        }
-                    }
-            );
+            XposedHelpers.findAndHookMethod(AudioRecord.class, "read", short[].class, int.class, int.class, int.class, shortArrayHook);
         }
 
-        // 5. Hook AudioRecord.read(ByteBuffer, int)
-        XposedHelpers.findAndHookMethod(
-                AudioRecord.class,
-                "read",
-                ByteBuffer.class, int.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!IS_IN_READ_HOOK.get()) {
-                            IS_IN_READ_HOOK.set(Boolean.TRUE);
-                            param.setObjectExtra("top_level", Boolean.TRUE);
-                        }
-                    }
+        // 5. AudioRecord.read(ByteBuffer, int)
+        XposedHelpers.findAndHookMethod(AudioRecord.class, "read", ByteBuffer.class, int.class, byteBufferHook);
 
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (param.getObjectExtra("top_level") == Boolean.TRUE) {
-                            try {
-                                Object res = param.getResult();
-                                if (res instanceof Integer) {
-                                    int bytesRead = (Integer) res;
-                                    if (bytesRead > 0) {
-                                        processByteBufferRead((AudioRecord) param.thisObject, (ByteBuffer) param.args[0], bytesRead);
-                                    }
-                                }
-                            } finally {
-                                IS_IN_READ_HOOK.set(Boolean.FALSE);
-                            }
-                        }
-                    }
-                }
-        );
-
-        // 6. Hook AudioRecord.read(ByteBuffer, int, int) [API 23+]
+        // 6. AudioRecord.read(ByteBuffer, int, int) [API 23+]
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            XposedHelpers.findAndHookMethod(
-                    AudioRecord.class,
-                    "read",
-                    ByteBuffer.class, int.class, int.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            if (!IS_IN_READ_HOOK.get()) {
-                                IS_IN_READ_HOOK.set(Boolean.TRUE);
-                                param.setObjectExtra("top_level", Boolean.TRUE);
-                            }
-                        }
-
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            if (param.getObjectExtra("top_level") == Boolean.TRUE) {
-                                try {
-                                    Object res = param.getResult();
-                                    if (res instanceof Integer) {
-                                        int bytesRead = (Integer) res;
-                                        if (bytesRead > 0) {
-                                            processByteBufferRead((AudioRecord) param.thisObject, (ByteBuffer) param.args[0], bytesRead);
-                                        }
-                                    }
-                                } finally {
-                                    IS_IN_READ_HOOK.set(Boolean.FALSE);
-                                }
-                            }
-                        }
-                    }
-            );
+            XposedHelpers.findAndHookMethod(AudioRecord.class, "read", ByteBuffer.class, int.class, int.class, byteBufferHook);
         }
 
-        // 7. Hook AudioRecord.read(float[], int, int, int) [API 23+]
+        // 7. AudioRecord.read(float[], int, int, int) [API 23+]
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            XposedHelpers.findAndHookMethod(
-                    AudioRecord.class,
-                    "read",
-                    float[].class, int.class, int.class, int.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            if (!IS_IN_READ_HOOK.get()) {
-                                IS_IN_READ_HOOK.set(Boolean.TRUE);
-                                param.setObjectExtra("top_level", Boolean.TRUE);
-                            }
-                        }
-
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            if (param.getObjectExtra("top_level") == Boolean.TRUE) {
-                                try {
-                                    Object res = param.getResult();
-                                    if (res instanceof Integer) {
-                                        int floatsRead = (Integer) res;
-                                        if (floatsRead > 0) {
-                                            processFloatArrayRead((AudioRecord) param.thisObject, (float[]) param.args[0], (Integer) param.args[1], floatsRead);
-                                        }
-                                    }
-                                } finally {
-                                    IS_IN_READ_HOOK.set(Boolean.FALSE);
-                                }
-                            }
-                        }
-                    }
-            );
+            XposedHelpers.findAndHookMethod(AudioRecord.class, "read", float[].class, int.class, int.class, int.class, floatArrayHook);
         }
     }
 
     private static void syncEngineParams(AudioRecord record, VoiceDspEngine engine, VoiceConfigManager.ConfigSnapshot cfg) {
-        if (record != null) {
-            try {
-                int sr = record.getSampleRate();
-                if (sr > 0) engine.setSampleRate(sr);
-                int ch = record.getChannelCount();
-                if (ch >= 1 && ch <= 2) engine.setChannelCount(ch);
-            } catch (Throwable ignored) {
-            }
-        }
+        syncRecordAudioFormat(record, engine);
         engine.setMode(cfg.mode);
         engine.setStyle(cfg.style);
         engine.setEffectStrength(cfg.strength);

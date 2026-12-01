@@ -7,7 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Root (su) Privilege & Audio HAL Routing Manager v4.0.
+ * Root (su) Privilege & Cross-Process Property Sync Manager v5.0.
  */
 public class RootShellManager {
 
@@ -80,46 +80,40 @@ public class RootShellManager {
     }
 
     /**
-     * Synchronize both Android SystemProperties (immune to SELinux file restrictions in QQ/WeChat)
-     * and the world-readable /data/local/tmp/belial_voice_cfg.prop file.
+     * Synchronize both Android SystemProperties and the fallback config file via Root.
+     * Called exclusively from VoiceConfigManager's serialized executor to avoid race conditions.
      */
     public static boolean syncGlobalConfigAndProps(String path, String content, boolean enabled, int mode, int style, int strengthPct) {
-        String escaped = content.replace("'", "'\\''");
+        // Ensure heredoc delimiter never collides with content and always ends with newline
+        String safeContent = content.endsWith("\n") ? content : (content + "\n");
         ShellResult res = execSu(
                 "setprop persist.belial.voice.enabled " + (enabled ? "1" : "0"),
                 "setprop persist.belial.voice.mode " + mode,
                 "setprop persist.belial.voice.style " + style,
                 "setprop persist.belial.voice.strength " + strengthPct,
-                "cat << 'EOF_BELIAL' > " + path + "\n" + escaped + "EOF_BELIAL",
+                "cat << 'EOF_BELIAL' > " + path + "\n" + safeContent + "EOF_BELIAL",
                 "chmod 0644 " + path,
                 "chcon u:object_r:shell_data_file:s0 " + path + " 2>/dev/null || true"
         );
         return res.isSuccess();
     }
 
-    public static boolean writeGlobalConfigFile(String path, String content) {
-        String escaped = content.replace("'", "'\\''");
-        ShellResult res = execSu(
-                "cat << 'EOF_BELIAL' > " + path + "\n" + escaped + "EOF_BELIAL",
-                "chmod 0644 " + path,
-                "chcon u:object_r:shell_data_file:s0 " + path + " 2>/dev/null || true"
-        );
-        return res.isSuccess();
-    }
-
-    public static String setupRootAudioHalEnvironment(boolean enableHalHook, int mode) {
+    /**
+     * Read-only diagnostic probe for Root environment (SELinux status, platform, PCM capture nodes).
+     * Does NOT mutate `persist.belial.voice.*` properties (avoiding races with VoiceConfigManager).
+     */
+    public static String probeRootAudioEnvironment() {
         List<String> cmds = new ArrayList<>();
-        cmds.add("setprop persist.belial.voice.enabled " + (enableHalHook ? "1" : "0"));
-        cmds.add("setprop persist.belial.voice.mode " + mode);
-        cmds.add("ls -l /dev/snd/pcmC*c 2>/dev/null | head -n 4");
-        cmds.add("getprop ro.board.platform");
+        cmds.add("echo \"SELinux=$(getenforce 2>/dev/null || echo unknown)\"");
+        cmds.add("echo \"Platform=$(getprop ro.board.platform)\"");
+        cmds.add("echo \"PCM=$(ls /dev/snd/pcmC*c 2>/dev/null | head -n 3 | tr '\\n' ' ')\"");
 
         ShellResult res = execSu(cmds.toArray(new String[0]));
         if (!res.isSuccess()) {
             return "Root 未授权或执行失败: " + res.stderr;
         }
-        String info = res.stdout.replace("\n", " | ");
-        return "Root Audio HAL 已就绪 (" + (info.isEmpty() ? "uid=0" : info) + ")";
+        String info = res.stdout.replace("\n", " | ").trim();
+        return "Root 环境已就绪 (" + (info.isEmpty() ? "uid=0" : info) + ")";
     }
 
     public static void grantSelfPermissionsViaRoot(String packageName) {
@@ -127,10 +121,11 @@ public class RootShellManager {
             execSu(
                     "pm grant " + packageName + " android.permission.RECORD_AUDIO 2>/dev/null",
                     "pm grant " + packageName + " android.permission.MODIFY_AUDIO_SETTINGS 2>/dev/null",
+                    "pm grant " + packageName + " android.permission.POST_NOTIFICATIONS 2>/dev/null",
                     "appops set " + packageName + " SYSTEM_ALERT_WINDOW allow 2>/dev/null",
                     "appops set " + packageName + " RECORD_AUDIO allow 2>/dev/null",
                     "appops set " + packageName + " PROJECT_MEDIA allow 2>/dev/null"
             );
-        }).start();
+        }, "BelialPermGrantThread").start();
     }
 }

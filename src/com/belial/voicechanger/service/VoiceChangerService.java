@@ -39,10 +39,10 @@ import com.belial.voicechanger.root.RootShellManager;
 import com.belial.voicechanger.ui.MainActivity;
 
 /**
- * Foreground Root Voice Changer Service v3.0:
- * 1. Manages the Global Floating Ball (全局悬浮球) with Clean Mode / Earrape Mode quick switch
- * 2. Runs Hardware-Denoised (NS + AEC) Real-time Microphone Ear-Return Monitor (实时麦克风变声耳返测试)
- * 3. Synchronizes Root HAL & Xposed Global Voice Config
+ * Foreground Root Voice Changer Service v5.0:
+ * 1. Manages Global Floating Ball with Clean / Duixian / Earrape 3-style quick switch
+ * 2. Runs Real-time Microphone Ear-Return Monitor with clean session reset
+ * 3. Synchronizes config cleanly via VoiceConfigManager (XSharedPreferences + serialized Root sync)
  */
 public class VoiceChangerService extends Service {
 
@@ -158,9 +158,16 @@ public class VoiceChangerService extends Service {
 
     private Notification buildNotification() {
         VoiceConfigManager.ConfigSnapshot cfg = VoiceConfigManager.loadFromPrefs(this);
-        String styleTag = (cfg.style == VoiceDspEngine.STYLE_EARRAPE) ? "[炸麦模式]" : "[清爽模式]";
+        String styleTag;
+        if (cfg.style == VoiceDspEngine.STYLE_EARRAPE) {
+            styleTag = "[炸麦模式]";
+        } else if (cfg.style == VoiceDspEngine.STYLE_DUIXIAN || cfg.mode == VoiceDspEngine.MODE_DUIXIAN) {
+            styleTag = "[对线模式]";
+        } else {
+            styleTag = "[清爽模式]";
+        }
         String modeTitle = cfg.enabled ? (styleTag + " " + VoiceDspEngine.getModeName(cfg.mode)) : "原声 (变声已暂停)";
-        String subText = isLoopbackRunning ? "实时麦克风耳返监听中 (硬件降噪已开启)..." : "全局 Root & Xposed 变声守护中";
+        String subText = isLoopbackRunning ? "实时麦克风耳返监听中..." : "全局 LSPosed & Root 变声守护中";
 
         Intent openIntent = new Intent(this, MainActivity.class);
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
@@ -176,7 +183,7 @@ public class VoiceChangerService extends Service {
             builder = new Notification.Builder(this);
         }
 
-        builder.setContentTitle("贝利亚变声器 · " + modeTitle)
+        builder.setContentTitle("贝利亚变声器 v5.0 · " + modeTitle)
                 .setContentText(subText)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setContentIntent(pi)
@@ -262,17 +269,27 @@ public class VoiceChangerService extends Service {
             floatingStyleToggleBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
             floatingStyleToggleBtn.setOnClickListener(v -> {
                 VoiceConfigManager.ConfigSnapshot cfg = VoiceConfigManager.loadFromPrefs(VoiceChangerService.this);
-                int nextStyle = (cfg.style == VoiceDspEngine.STYLE_CLEAN)
-                        ? VoiceDspEngine.STYLE_EARRAPE
-                        : VoiceDspEngine.STYLE_CLEAN;
-                VoiceConfigManager.saveConfig(VoiceChangerService.this, cfg.enabled, cfg.mode, nextStyle, cfg.strength, cfg.rootHalHook);
+                int nextStyle;
+                if (cfg.style == VoiceDspEngine.STYLE_CLEAN) {
+                    nextStyle = VoiceDspEngine.STYLE_DUIXIAN;
+                } else if (cfg.style == VoiceDspEngine.STYLE_DUIXIAN) {
+                    nextStyle = VoiceDspEngine.STYLE_EARRAPE;
+                } else {
+                    nextStyle = VoiceDspEngine.STYLE_CLEAN;
+                }
+                int nextMode = cfg.mode;
+                if (nextStyle != VoiceDspEngine.STYLE_DUIXIAN && nextMode == VoiceDspEngine.MODE_DUIXIAN) {
+                    nextMode = VoiceDspEngine.MODE_BELIAL;
+                }
+                VoiceConfigManager.saveConfig(VoiceChangerService.this, cfg.enabled, nextMode, nextStyle, cfg.strength, cfg.rootPropSync);
                 refreshEngineFromConfig();
                 updateFloatingBallUI();
                 updateNotification();
-                Toast.makeText(VoiceChangerService.this, "已切换音质: " + VoiceDspEngine.getStyleName(nextStyle), Toast.LENGTH_SHORT).show();
+                Toast.makeText(VoiceChangerService.this, "已切换引擎: " + VoiceDspEngine.getStyleName(nextStyle), Toast.LENGTH_SHORT).show();
             });
 
             floatingExpandedPanel.addView(floatingStyleToggleBtn);
+            floatingExpandedPanel.addView(createQuickModeItem("📢 原声对线麦 (超大声带噪)", VoiceDspEngine.MODE_DUIXIAN, "#FF9100"));
             floatingExpandedPanel.addView(createQuickModeItem("😈 贝利亚音 (暗黑魔神)", VoiceDspEngine.MODE_BELIAL, "#FF1744"));
             floatingExpandedPanel.addView(createQuickModeItem("💋 御姐音 (磁性女神)", VoiceDspEngine.MODE_YUJIE, "#E040FB"));
             floatingExpandedPanel.addView(createQuickModeItem("🍌 小黄人/搞怪娃娃", VoiceDspEngine.MODE_MINION, "#FFD740"));
@@ -339,8 +356,8 @@ public class VoiceChangerService extends Service {
             VoiceConfigManager.ConfigSnapshot cfg = VoiceConfigManager.loadFromPrefs(VoiceChangerService.this);
             boolean enabled = (targetMode != VoiceDspEngine.MODE_ORIGINAL);
             int newMode = enabled ? targetMode : cfg.mode;
-            VoiceConfigManager.saveConfig(VoiceChangerService.this, enabled, newMode, cfg.style, cfg.strength, cfg.rootHalHook);
-            RootShellManager.setupRootAudioHalEnvironment(enabled && cfg.rootHalHook, newMode);
+            int newStyle = (targetMode == VoiceDspEngine.MODE_DUIXIAN) ? VoiceDspEngine.STYLE_DUIXIAN : cfg.style;
+            VoiceConfigManager.saveConfig(VoiceChangerService.this, enabled, newMode, newStyle, cfg.strength, cfg.rootPropSync);
             refreshEngineFromConfig();
             isPanelExpanded = false;
             if (floatingExpandedPanel != null) {
@@ -356,22 +373,36 @@ public class VoiceChangerService extends Service {
     private void updateFloatingBallUI() {
         if (floatingBadgeText == null) return;
         VoiceConfigManager.ConfigSnapshot cfg = VoiceConfigManager.loadFromPrefs(this);
-        String stylePrefix = (cfg.style == VoiceDspEngine.STYLE_EARRAPE) ? "💥" : "✨";
+        String stylePrefix;
+        if (cfg.style == VoiceDspEngine.STYLE_EARRAPE) {
+            stylePrefix = "💥";
+        } else if (cfg.style == VoiceDspEngine.STYLE_DUIXIAN) {
+            stylePrefix = "📢";
+        } else {
+            stylePrefix = "✨";
+        }
+
         String badge;
         String strokeColor;
         if (!cfg.enabled) {
             badge = "🎙️ 原声";
             strokeColor = "#78909C";
+        } else if (cfg.mode == VoiceDspEngine.MODE_DUIXIAN) {
+            badge = "📢 对线电麦";
+            strokeColor = "#FF9100";
         } else if (cfg.mode == VoiceDspEngine.MODE_BELIAL) {
             badge = stylePrefix + " 贝利亚音";
-            strokeColor = (cfg.style == VoiceDspEngine.STYLE_EARRAPE) ? "#FF1744" : "#00E5FF";
+            if (cfg.style == VoiceDspEngine.STYLE_EARRAPE) strokeColor = "#FF1744";
+            else if (cfg.style == VoiceDspEngine.STYLE_DUIXIAN) strokeColor = "#FF9100";
+            else strokeColor = "#00E5FF";
         } else if (cfg.mode == VoiceDspEngine.MODE_YUJIE) {
             badge = stylePrefix + " 御姐音";
-            strokeColor = "#E040FB";
+            strokeColor = (cfg.style == VoiceDspEngine.STYLE_DUIXIAN) ? "#FF9100" : "#E040FB";
         } else {
             badge = stylePrefix + " 小黄人音";
-            strokeColor = "#FFD740";
+            strokeColor = (cfg.style == VoiceDspEngine.STYLE_DUIXIAN) ? "#FF9100" : "#FFD740";
         }
+
         floatingBadgeText.setText(badge);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.parseColor("#E61A0926"));
@@ -381,10 +412,13 @@ public class VoiceChangerService extends Service {
 
         if (floatingStyleToggleBtn != null) {
             if (cfg.style == VoiceDspEngine.STYLE_CLEAN) {
-                floatingStyleToggleBtn.setText("✨ 当前: 清爽纯净 (点此切炸麦)");
+                floatingStyleToggleBtn.setText("✨ 引擎: 清爽纯净 (点此切对线)");
                 floatingStyleToggleBtn.setTextColor(Color.parseColor("#00E5FF"));
+            } else if (cfg.style == VoiceDspEngine.STYLE_DUIXIAN) {
+                floatingStyleToggleBtn.setText("📢 引擎: 暴走对线 (点此切炸麦)");
+                floatingStyleToggleBtn.setTextColor(Color.parseColor("#FF9100"));
             } else {
-                floatingStyleToggleBtn.setText("💥 当前: 炸麦狂暴版 (点此切清爽)");
+                floatingStyleToggleBtn.setText("💥 引擎: 炸麦狂暴 (点此切清爽)");
                 floatingStyleToggleBtn.setTextColor(Color.parseColor("#FF5252"));
             }
         }
@@ -401,7 +435,7 @@ public class VoiceChangerService extends Service {
         isFloatingShowing = false;
     }
 
-    // ===================== REAL-TIME MIC EAR-RETURN MONITOR (硬件降噪 + 防啸叫实时变声耳返) =====================
+    // ===================== REAL-TIME MIC EAR-RETURN MONITOR =====================
 
     private void startLoopbackMonitor() {
         if (isLoopbackRunning) return;
@@ -412,6 +446,7 @@ public class VoiceChangerService extends Service {
             final int sampleRate = 44100;
             loopbackEngine.setSampleRate(sampleRate);
             loopbackEngine.setChannelCount(1);
+            loopbackEngine.resetState();
 
             int minRecBuf = AudioRecord.getMinBufferSize(
                     sampleRate,
@@ -433,7 +468,6 @@ public class VoiceChangerService extends Service {
             AutomaticGainControl agc = null;
 
             try {
-                // Use VOICE_COMMUNICATION so Android's hardware DSP activates built-in Echo Cancellation & Noise Suppression!
                 recorder = new AudioRecord(
                         MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                         sampleRate,
@@ -443,7 +477,6 @@ public class VoiceChangerService extends Service {
                 );
 
                 if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
-                    // Fallback to MIC if VOICE_COMMUNICATION is busy
                     recorder.release();
                     recorder = new AudioRecord(
                             MediaRecorder.AudioSource.MIC,
@@ -460,7 +493,6 @@ public class VoiceChangerService extends Service {
                     return;
                 }
 
-                // Explicitly enable hardware NoiseSuppressor & AcousticEchoCanceler on the audio session
                 int sessionId = recorder.getAudioSessionId();
                 try {
                     if (NoiseSuppressor.isAvailable()) {
@@ -471,7 +503,6 @@ public class VoiceChangerService extends Service {
                         aec = AcousticEchoCanceler.create(sessionId);
                         if (aec != null) aec.setEnabled(true);
                     }
-                    // Turn OFF aggressive hardware AGC if it pumps background hiss
                     if (AutomaticGainControl.isAvailable()) {
                         agc = AutomaticGainControl.create(sessionId);
                         if (agc != null) agc.setEnabled(false);
@@ -495,21 +526,27 @@ public class VoiceChangerService extends Service {
 
                 recorder.startRecording();
                 player.play();
-                showToastOnMain("已开启硬件降噪 + WSOLA 纯净变声耳返");
+
+                boolean isDuixian = (loopbackEngine.getStyle() == VoiceDspEngine.STYLE_DUIXIAN
+                        || loopbackEngine.getMode() == VoiceDspEngine.MODE_DUIXIAN);
+                showToastOnMain(isDuixian
+                        ? "已开启对线模式耳返（响度极大，建议戴耳机试听）"
+                        : "已开启硬件降噪 + 实时变声耳返");
 
                 short[] pcmBuf = new short[1024];
                 while (isLoopbackRunning) {
                     int read = recorder.read(pcmBuf, 0, pcmBuf.length);
                     if (read > 0) {
+                        loopbackEngine.processShorts(pcmBuf, 0, read);
+
                         double sumSq = 0;
                         for (int i = 0; i < read; i++) {
                             double norm = pcmBuf[i] / 32768.0;
                             sumSq += norm * norm;
                         }
                         double rms = Math.sqrt(sumSq / read);
-                        currentMicLevelDb = (float) Math.min(100.0, Math.max(0.0, (rms * 350.0)));
+                        currentMicLevelDb = (float) Math.min(100.0, Math.max(0.0, (rms * 260.0)));
 
-                        loopbackEngine.processShorts(pcmBuf, 0, read);
                         player.write(pcmBuf, 0, read);
                     }
                 }
