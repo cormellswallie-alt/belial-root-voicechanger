@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.BelialStudioPro" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">#00E5FF</item>
+        <item name="android:colorPrimaryDark">#090C14</item>
+        <item name="android:colorAccent">#FF2E63</item>
+        <item name="android:windowBackground">#090C14</item>
+        <item name="android:statusBarColor">#090C14</item>
+        <item name="android:navigationBarColor">#0D111C</item>
+    </style>
+</resources>

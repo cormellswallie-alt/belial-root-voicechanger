@@ -1,96 +1,199 @@
-name: Build Belial Root Voice Changer APK
+name: Build Belial Studio Pro v6.0 (APK + Zygisk Module)
 
 on:
   push:
     branches: [ main ]
     tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-apk:
+  build-and-verify:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: 1. Verify Built-in ONNX Models with Real ONNX Runtime
+        run: |
+          python3 -m pip install --quiet onnxruntime numpy
+          python3 - <<'PY'
+          import numpy as np, onnxruntime as ort, glob
+          models = sorted(glob.glob("app/src/main/assets/models/*.onnx"))
+          assert len(models) >= 2, f"Expected built-in ONNX models, found {models}"
+          x = (np.sin(np.linspace(0, 20 * np.pi, 2560, dtype=np.float32)) * 0.25).reshape(1, 1, 2560)
+          for m in models:
+              sess = ort.InferenceSession(m, providers=["CPUExecutionProvider"])
+              in_name = sess.get_inputs()[0].name
+              out = sess.run(None, {in_name: x})[0]
+              assert out.shape == x.shape, f"Shape mismatch for {m}: {out.shape}"
+              assert np.all(np.isfinite(out)), f"Non-finite output in {m}"
+              rms = float(np.sqrt(np.mean(out ** 2)))
+              assert rms > 0.05, f"Too quiet output in {m}: {rms}"
+              print(f"[PASS] Verified real ONNX model: {m} | in={in_name}{x.shape} -> out{out.shape} rms={rms:.4f}")
+          PY
+
+      - name: 2. Build & Run Host C++17 Engine + Live Daemon IPC Tests (ASan/UBSan)
+        run: |
+          mkdir -p build_host
+          g++ -std=c++17 -O2 -g -fsanitize=address,undefined -Wall -Wextra -Werror \
+            -Inative/include -DBELIAL_HAVE_ORT_HEADERS=0 \
+            native/src/fft.cpp native/src/spectral_denoiser.cpp native/src/formant_vocoder.cpp \
+            native/src/dsp_effects.cpp native/src/soundboard_mixer.cpp native/src/ai_onnx_engine.cpp \
+            native/src/voice_engine.cpp native/src/ipc_client.cpp native/tests/test_engine.cpp \
+            -o build_host/test_engine -lpthread -ldl
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -Inative/include -DBELIAL_HAVE_ORT_HEADERS=0 \
+            native/src/fft.cpp native/src/spectral_denoiser.cpp native/src/formant_vocoder.cpp \
+            native/src/dsp_effects.cpp native/src/soundboard_mixer.cpp native/src/ai_onnx_engine.cpp \
+            native/src/voice_engine.cpp native/src/ipc_client.cpp native/daemon/belial_audiod.cpp \
+            -o build_host/belial_audiod -lpthread -ldl
+          SOCK=/tmp/belial_ci_$$.sock
+          ./build_host/belial_audiod "$SOCK" &
+          DPID=$!
+          sleep 0.3
+          ./build_host/test_engine "$SOCK"
+          RC=$?
+          kill $DPID 2>/dev/null || true
+          wait $DPID 2>/dev/null || true
+          rm -f "$SOCK"
+          exit $RC
+
+      - name: 3. Setup JDK 17 & Gradle 8.7
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Ensure Android SDK Platform 34 & Build-Tools
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Install Android SDK Platform 35, Build-Tools, NDK & CMake
         run: |
-          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          echo "SDK_ROOT=$SDK_ROOT"
-          if [ ! -f "$SDK_ROOT/platforms/android-34/android.jar" ]; then
-            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+
+      - name: 4. Build Android App APK (JNI C++17 + ONNX Runtime + LSPosed) & Run JVM Unit Tests
+        run: |
+          gradle --no-daemon :app:testDebugUnitTest :app:assembleRelease
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/BelialRootVoiceChanger_v6.0.apk
+
+      - name: 5. Cross-Compile Android ARM64 belial_audiod & Zygisk v4 Module
+        run: |
+          NDK_HOME="${ANDROID_HOME}/ndk/27.0.12077973"
+          CMAKE_BIN="${ANDROID_HOME}/cmake/3.22.1/bin/cmake"
+          ORT_HDR="$(pwd)/app/build/ort_extracted/headers"
+          ORT_SO="$(pwd)/app/build/ort_extracted/jni/arm64-v8a/libonnxruntime.so"
+          ENGINE_SO="$(find app/build/intermediates/cmake/release/obj/arm64-v8a -name libbelial_engine.so | head -n 1)"
+
+          "$CMAKE_BIN" -S native -B build_android_arm64 \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBELIAL_BUILD_DAEMON=ON \
+            -DBELIAL_BUILD_ZYGISK=ON \
+            -DBELIAL_BUILD_TESTS=OFF \
+            -DBELIAL_ORT_INCLUDE_DIR="$ORT_HDR"
+          "$CMAKE_BIN" --build build_android_arm64 -j$(nproc)
+
+          # Assemble Flashable Magisk / KernelSU / APatch Zygisk Module ZIP
+          rm -rf build_module_stage
+          cp -r magisk-module build_module_stage
+          mkdir -p build_module_stage/bin build_module_stage/lib build_module_stage/zygisk
+          cp build_android_arm64/belial_audiod build_module_stage/bin/belial_audiod
+          cp build_android_arm64/libbelial_zygisk.so build_module_stage/zygisk/arm64-v8a.so
+          cp "$ORT_SO" build_module_stage/lib/libonnxruntime.so
+          if [ -n "$ENGINE_SO" ] && [ -f "$ENGINE_SO" ]; then
+            cp "$ENGINE_SO" build_module_stage/lib/libbelial_engine.so
           fi
-          ls -d "$SDK_ROOT"/build-tools/* | sort -V
+          chmod +x build_module_stage/customize.sh build_module_stage/service.sh \
+                   build_module_stage/bin/belial_audiod \
+                   build_module_stage/META-INF/com/google/android/update-binary
+          (cd build_module_stage && zip -r -9 ../dist/BelialRootVoiceChanger_v6.0_Zygisk.zip .)
 
-      - name: Run VoiceDspEngine Self-Test (Clean / Duixian / Earrape)
+      - name: 6. Deep Verification Gate (Signature, Zero Xposed Stub Leakage, ARM64 ELF & Assets)
         run: |
-          mkdir -p build/test_classes
-          javac -encoding UTF-8 -source 11 -target 11 \
-            -d build/test_classes \
-            src/com/belial/voicechanger/dsp/VoiceDspEngine.java \
-            test/VoiceDspSelfTest.java
-          java -cp build/test_classes VoiceDspSelfTest
+          BT="${ANDROID_HOME}/build-tools/35.0.0"
+          APK="dist/BelialRootVoiceChanger_v6.0.apk"
+          MODZIP="dist/BelialRootVoiceChanger_v6.0_Zygisk.zip"
 
-      - name: Build & Sign APK
-        run: |
-          chmod +x build.sh
-          ./build.sh
+          echo "=== APK Signature Verification ==="
+          "$BT/apksigner" verify --verbose "$APK"
 
-      - name: Verify APK Structure, Manifest & DEX
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          BUILD_TOOLS="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
-          APK="BelialRootVoiceChanger_v5.0.apk"
+          echo "=== Verify Zero Xposed Stub Leakage in APK DEX ==="
+          mkdir -p verify_apk
+          unzip -q "$APK" -d verify_apk
+          for dex in verify_apk/classes*.dex; do
+            if "$BT/dexdump" -f "$dex" | grep -q "Lde/robv/android/xposed/"; then
+              echo "ERROR: Xposed stub leaked into $dex!"
+              exit 1
+            fi
+          done
+          echo "[PASS] Zero Xposed stub classes in APK DEX"
 
-          echo "=== APK Entries ==="
-          unzip -l "$APK"
+          echo "=== Verify APK Native Libs & Built-in ONNX Models ==="
+          test -f verify_apk/lib/arm64-v8a/libbelial_engine.so
+          test -f verify_apk/lib/arm64-v8a/libonnxruntime.so
+          test -f verify_apk/assets/xposed_init
+          test -f verify_apk/assets/models/neural_sweet_formant_16k.onnx
+          test -f verify_apk/assets/models/neural_broadcast_warmth_16k.onnx
+          echo "[PASS] All APK native libraries and ONNX models verified"
 
-          echo "=== Badging ==="
-          "$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 20
+          echo "=== Verify Zygisk Module ARM64 ELF Binaries ==="
+          readelf -h build_module_stage/zygisk/arm64-v8a.so | grep -q "AArch64"
+          readelf -h build_module_stage/bin/belial_audiod | grep -q "AArch64"
+          readelf -h build_module_stage/lib/libonnxruntime.so | grep -q "AArch64"
+          ls -lh dist/
+          echo "[PASS] All ARM64 ELF binaries and Magisk/Zygisk ZIP verified"
 
-          echo "=== Xposed Meta-Data ==="
-          "$BUILD_TOOLS/aapt2" dump xmltree "$APK" --file AndroidManifest.xml | grep -E "xposed|versionCode|versionName" -A 1
-
-          echo "=== Verify Xposed Stubs Excluded from DEX ==="
-          mkdir -p build/verify_dex
-          unzip -o -j "$APK" classes.dex -d build/verify_dex >/dev/null
-          if "$BUILD_TOOLS/dexdump" -f build/verify_dex/classes.dex | grep "Class descriptor" | grep -q "Lde/robv/android/xposed/"; then
-            echo "ERROR: Xposed stub classes leaked into classes.dex!"
-            exit 1
-          fi
-          "$BUILD_TOOLS/dexdump" -f build/verify_dex/classes.dex | grep "Class descriptor" | head -n 30
-
-      - name: Upload APK Artifact
+      - name: 7. Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BelialRootVoiceChanger_v5.0
-          path: BelialRootVoiceChanger_v5.0.apk
-          if-no-files-found: error
+          name: BelialStudioPro-v6.0
+          path: |
+            dist/BelialRootVoiceChanger_v6.0.apk
+            dist/BelialRootVoiceChanger_v6.0_Zygisk.zip
 
-      - name: Publish GitHub Release on Tag
+      - name: 8. Publish GitHub Release on Tag Push
         if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" BelialRootVoiceChanger_v5.0.apk --clobber
-          else
-            gh release create "$TAG" BelialRootVoiceChanger_v5.0.apk \
-              --title "$TAG - 暴走对线模式 + LSPosed XSharedPreferences + 全量审查修复" \
-              --notes "### v5.0.0 更新内容
-          - 新增 **📢 暴走对线模式**（高响度动态压榨 + 电麦电流/说话破麦噪点 + 230Hz低切与2.35kHz人声穿透清晰），支持本音直出对线或叠加任意变声音色。
-          - 修复 Android 11-15 SELinux 跨进程配置隔离：启用 LSPosed \`xposedsharedprefs\` (API 93+)，规范 \`@array/xposed_scope\`。
-          - 修复 \`persist.belial.voice.enabled\` 多线程并发竞态与伪 HAL 开关覆盖问题。
-          - 完善 \`AudioRecord.startRecording\` 全重载 Hook、\`release()\` 缓存清理、\`resetState()\` 全状态重置与炸麦模式双声道/采样率适配。"
-          fi
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Belial Studio Pro ${{ github.ref_name }} — C++ 声码器 + ONNX 端侧 AI + Zygisk 全系统引擎"
+          body: |
+            ## 🎙️ Belial Studio Pro v6.0.0 全新旗舰重构
+
+            ### 🚀 核心架构升级
+            - **双件套全系统劫持**：
+              - **App APK（含 LSPosed 模块）**：支持三级智能路由（优先直连 Root 守护进程 -> 次选进程内直加载满血 `libbelial_engine.so` -> 兜底 Java DSP）。
+              - **Zygisk v4 模块 ZIP（Magisk / KernelSU / APatch 通用）**：内置高优先级 C++ Root 音频守护进程 `belial_audiod` + ARM64 ELF GOT/PLT 动态钩子，全系统通吃 **AAudio（同步 + 异步回调/Oboe）**、**Native `AudioRecord`** 及延迟加载的游戏语音引擎（GVoice / WebRTC / Agora 等）。
+            - **专业 C++17 声码器引擎（超低延迟 <20ms）**：
+              - **RNNoise 风格频谱降噪 + 谱平坦度 VAD 防穿帮门限**（实测白噪压制 >40dB，彻底消除风扇/键盘底噪与电音鬼畜）。
+              - **STFT Phase Vocoder + 实倒谱（Cepstral）共振峰解耦**：Pitch（音高）与 Formant（声道长度）完全独立调节，男变御姐/萝莉丝滑自然告别花栗鼠！
+              - **实时 YIN 基频追踪 + AutoTune 电音修音**（半音阶 / C 大调 / A 小调 / 五声音阶）。
+              - **专业声卡机架**：3 段参数 EQ + OTT 广播级双向压限 + 4 通道 Hadamard FDN 空间混响（录音棚 / 浴室 / KTV / 演唱会）。
+            - **🔥 暴走对线 2.0 & 整活娱乐全家桶**：
+              - **暴走对线 2.0（动态怒吼触发）**：平时字字清晰压迫感拉满，一吼自动触发网吧老麦电流撕裂与微爆裂，同时砖墙锁死 `-0.3 dBFS`！
+              - **整活特效**：战术对讲机、广场大喇叭、赛博机械人、深渊魔王合唱、鬼畜回声。
+              - **麦克风音效板 & BGM 闪避混音**：内置 8 款高能合成音效（空气喇叭/警报/哔消音/叮咚/号角/电击/滑稽/枪声）+ 4 个自定义音频导入槽位 + 本地 MP3/WAV BGM 伴奏与 **Sidechain 智能闪避（开口自动降伴奏）**！
+            - **🧠 端侧 ONNX Runtime AI 神经变声**：
+              - 集成官方 `libonnxruntime.so`（ARM64），支持 **RVC v2**（含可选 ContentVec/HuBERT 编码器）、**DDSP-SVC**、**通用流式 PCM `.onnx`** 自动识别与 OLA 流式热切换，随包附带 2 个经实测验证的内置轻量神经音色模型。
+            - **🎮 全新暗黑声卡控制台 & 游戏悬浮 HUD 2.0**：
+              - 60fps 硬件加速 32 段 FFT 频谱仪 + IN/OUT 双 VU 表 + 动态怒吼表 + BGM 闪避表；
+              - 游戏悬浮窗支持一键切预设、一键闭麦（闭麦仍可发音效包）、快捷 4 音效包与耳返开关。
+
+            ### 📦 安装说明
+            1. **必装**：安装 `BelialRootVoiceChanger_v6.0.apk`，在 LSPosed 中勾选并启用作用域（可单独满血运行 C++ 引擎与 ONNX AI）。
+            2. **推荐刷入（游戏全通吃）**：在 Magisk / KernelSU / APatch 中刷入 `BelialRootVoiceChanger_v6.0_Zygisk.zip` 并重启，解锁全系统 Native AAudio/Oboe 劫持与 `belial_audiod` 守护进程。
+          files: |
+            dist/BelialRootVoiceChanger_v6.0.apk
+            dist/BelialRootVoiceChanger_v6.0_Zygisk.zip

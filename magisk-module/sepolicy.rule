@@ -1,0 +1,9 @@
+# Allow untrusted/isolated app processes (games/chat apps) to talk to belial_audiod abstract Unix socket
+allow untrusted_app su unix_stream_socket { connectto read write getopt setopt }
+allow untrusted_app_25 su unix_stream_socket { connectto read write getopt setopt }
+allow untrusted_app_27 su unix_stream_socket { connectto read write getopt setopt }
+allow untrusted_app_29 su unix_stream_socket { connectto read write getopt setopt }
+allow untrusted_app_30 su unix_stream_socket { connectto read write getopt setopt }
+allow untrusted_app_32 su unix_stream_socket { connectto read write getopt setopt }
+allow untrusted_app_all magisk unix_stream_socket { connectto read write getopt setopt }
+allow untrusted_app_all init unix_stream_socket { connectto read write getopt setopt }
