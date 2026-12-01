@@ -53,20 +53,9 @@ struct SLAndroidSimpleBufferQueueItf_ {
                                  slAndroidSimpleBufferQueueCallback callback, void* pContext);
 };
 
-// Track OpenSL recording buffers enqueued via hooked OpenSL symbols or libaudioclient AudioRecord::read
+// Track OpenSL / libaudioclient Native AudioRecord::read
 using OrigAudioRecordReadFn = ssize_t (*)(void* self, void* buffer, size_t size, bool blocking);
 OrigAudioRecordReadFn gOrigNativeAudioRecordRead = nullptr;
-
-ssize_t hooked_NativeAudioRecord_read(void* self, void* buffer, size_t size, bool blocking) {
-    if (!gOrigNativeAudioRecordRead) return -1;
-    ssize_t bytesRead = gOrigNativeAudioRecordRead(self, buffer, size, blocking);
-    if (bytesRead > 0 && buffer && (bytesRead % 2 == 0)) {
-        // Default 48kHz mono PCM16 processing (Daemon adapts cleanly; safe for WebRTC/Native AudioRecord)
-        NativeHookRuntime::get().processPcm16(
-            static_cast<int16_t*>(buffer), static_cast<int>(bytesRead / 2), 48000, 1);
-    }
-    return bytesRead;
-}
 
 // Shared hook runtime: tries belial_audiod daemon first, seamlessly falls back to in-process VoiceEngine.
 class NativeHookRuntime {
@@ -98,6 +87,16 @@ private:
     belial::VoiceEngine fallbackEngine_{48000, 1};
     std::mutex fallbackMutex_;
 };
+
+ssize_t hooked_NativeAudioRecord_read(void* self, void* buffer, size_t size, bool blocking) {
+    if (!gOrigNativeAudioRecordRead) return -1;
+    ssize_t bytesRead = gOrigNativeAudioRecordRead(self, buffer, size, blocking);
+    if (bytesRead > 0 && buffer && (bytesRead % 2 == 0)) {
+        NativeHookRuntime::get().processPcm16(
+            static_cast<int16_t*>(buffer), static_cast<int>(bytesRead / 2), 48000, 1);
+    }
+    return bytesRead;
+}
 
 // Dynamic AAudio query helpers resolved via dlsym
 struct AAudioSyms {
